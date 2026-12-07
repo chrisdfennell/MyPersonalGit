@@ -133,6 +133,17 @@ public class PatAndTransportTests : IClassFixture<GitSmokeFactory>
     // ---------------------------------------------------------------
 
     [Fact]
+    public async Task CreateToken_Always_Returns_40_Alphanumeric_Chars()
+    {
+        // The old generator threw for about 1 token in 20 (too many '+' or '/' stripped).
+        for (var i = 0; i < 200; i++)
+        {
+            var token = await CreatePatAsync(new[] { "repo" });
+            Assert.Matches("^mypg_[A-Za-z0-9]{40}$", token);
+        }
+    }
+
+    [Fact]
     public async Task Push_With_Pat_As_Password_Succeeds()
     {
         await CreateRepoOnDiskAsync("pat-push");

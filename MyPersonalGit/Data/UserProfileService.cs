@@ -476,10 +476,8 @@ public class UserProfileService : IUserProfileService
 
     private static string GenerateToken()
     {
-        var bytes = new byte[32];
-        using var rng = RandomNumberGenerator.Create();
-        rng.GetBytes(bytes);
-        return "mypg_" + Convert.ToBase64String(bytes).Replace("+", "").Replace("/", "").Replace("=", "")[..40];
+        return "mypg_" + RandomNumberGenerator.GetString(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", 40);
     }
 
     public async Task<List<ActiveUserSession>> GetSessionsAsync(string username)
