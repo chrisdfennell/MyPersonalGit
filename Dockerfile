@@ -1,5 +1,5 @@
 # Build Stage
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /src
 COPY ["MyPersonalGit/MyPersonalGit.csproj", "MyPersonalGit/"]
 RUN dotnet restore "MyPersonalGit/MyPersonalGit.csproj"
