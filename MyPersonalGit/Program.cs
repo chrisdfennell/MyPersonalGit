@@ -7,6 +7,12 @@ using MyPersonalGit.Components;
 using MyPersonalGit.Data;
 using MyPersonalGit.Controllers;
 
+// Self-update helper mode: a short-lived container spawned by the Admin > Settings
+// "Update" button (see SelfUpdateService). It swaps the app container for the new
+// image version and exits instead of starting the web host.
+if (Environment.GetEnvironmentVariable("MPG_UPDATE_TARGET") is { Length: > 0 })
+    Environment.Exit(await SelfUpdater.RunAsync());
+
 var builder = WebApplication.CreateBuilder(args);
 
 // When hosted by the integration-test harness (WebApplicationFactory), skip the
@@ -133,7 +139,9 @@ builder.Services.AddSingleton<WorkflowYamlParser>();
 builder.Services.AddHostedService<WorkflowRunnerService>();
 builder.Services.AddSingleton<ISecurityService, SecurityService>();
 builder.Services.AddSingleton<IAdminService, AdminService>();
+builder.Services.AddSingleton<ISelfUpdateService, SelfUpdateService>();
 builder.Services.AddSingleton<IUserProfileService, UserProfileService>();
+builder.Services.AddSingleton<IPatTokenService, PatTokenService>();
 builder.Services.AddSingleton<IBranchProtectionService, BranchProtectionService>();
 builder.Services.AddSingleton<ISnippetService, SnippetService>();
 builder.Services.AddSingleton<IMirrorService, MirrorService>();
@@ -300,6 +308,13 @@ using (var scope = app.Services.CreateScope())
 
     // From 20260318210000: Route-level scoped access tokens
     try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""PersonalAccessTokens"" ADD COLUMN ""AllowedRoutes"" TEXT NOT NULL DEFAULT '[]';"); } catch { }
+
+    // Hashed PAT storage: tokens are stored as SHA-256 hashes; plaintext Token is blanked,
+    // so the legacy unique index on Token must go before a second blank row is inserted.
+    try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""PersonalAccessTokens"" ADD COLUMN ""TokenHash"" TEXT NOT NULL DEFAULT '';"); } catch { }
+    try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""PersonalAccessTokens"" ADD COLUMN ""TokenPrefix"" TEXT NOT NULL DEFAULT '';"); } catch { }
+    try { db.Database.ExecuteSqlRaw(@"DROP INDEX IF EXISTS ""IX_PersonalAccessTokens_Token"";"); } catch { }
+    try { db.Database.ExecuteSqlRaw(@"CREATE INDEX IF NOT EXISTS ""IX_PersonalAccessTokens_TokenHash"" ON ""PersonalAccessTokens"" (""TokenHash"");"); } catch { }
 
     // From 20260318220000: OAuth2 Provider, WebAuthn, SSPI, AGit Flow
     db.Database.ExecuteSqlRaw(@"
@@ -671,6 +686,27 @@ using (var scope = app.Services.CreateScope())
         Console.WriteLine($"Warning: Workflow run fixup failed: {ex.Message}");
     }
 
+    // Full-text code search: FTS5 shadow table over CodeSearchIndices (SQLite only).
+    try
+    {
+        CodeSearchFts.EnsureCreated(db, Console.WriteLine);
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"Warning: FTS5 code search setup failed (falling back to LIKE search): {ex.Message}");
+    }
+
+    // One-time migration to hashed PAT storage (DB plaintext rows + legacy *_tokens.json files)
+    try
+    {
+        var patProjectRoot = app.Configuration["Git:ProjectRoot"] ?? "/repos";
+        PatTokenService.MigrateToHashedStorage(db, Path.Combine(patProjectRoot, ".mypersonalgit"), Console.WriteLine);
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"Warning: PAT hashing migration failed: {ex.Message}");
+    }
+
     // Seed built-in secret scan patterns
     try
     {
@@ -783,6 +819,43 @@ using (var scope = app.Services.CreateScope())
     {
         Console.WriteLine($"Warning: Fork cleanup failed: {ex.Message}");
     }
+
+    // From 20260711: canonicalize repo names — DB rows must never carry the ".git"
+    // suffix (it belongs to the on-disk folder only). Older UI code stored the folder
+    // name verbatim, which broke owner/permission lookups for non-admin users.
+    // Skip any row whose clean name would collide with an existing clean row.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+            UPDATE ""Repositories""
+            SET ""Name"" = substr(""Name"", 1, length(""Name"") - 4)
+            WHERE ""Name"" LIKE '%.git'
+              AND lower(substr(""Name"", 1, length(""Name"") - 4)) NOT IN (
+                  SELECT lower(""Name"") FROM ""Repositories"" WHERE ""Name"" NOT LIKE '%.git'
+              );");
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"Warning: Repo name normalization failed: {ex.Message}");
+    }
+
+    // From 20260712: import-as-mirror — imports can register an ongoing pull mirror
+    try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""MigrationTasks"" ADD COLUMN ""SetupMirror"" INTEGER NOT NULL DEFAULT 0;"); } catch { }
+
+    // From 20260712: the admin-configured project root (SystemSettings.ProjectRoot)
+    // must win over appsettings everywhere. Dozens of call sites read
+    // config["Git:ProjectRoot"] directly, so instead of rewriting them all, project
+    // the DB value into configuration once here (and again on save in AdminService).
+    try
+    {
+        var dbProjectRoot = db.SystemSettings.Select(s => s.ProjectRoot).FirstOrDefault();
+        if (!string.IsNullOrEmpty(dbProjectRoot))
+            builder.Configuration["Git:ProjectRoot"] = dbProjectRoot;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"Warning: Project root config sync failed: {ex.Message}");
+    }
 }
 
 // Configure the HTTP request pipeline.
@@ -860,6 +933,14 @@ app.UseApiAuth();
 // NOTE: This uses `git http-backend` under the hood.
 app.UseBasicAuthForGit();
 app.UseGitHttpBackend();
+
+// Public build info — lets deployments verify which version is actually running
+// (no auth: it leaks nothing beyond what the release tags already publish).
+app.MapGet("/api/version", () => Results.Ok(new
+{
+    version = Environment.GetEnvironmentVariable("APP_VERSION") ?? "dev",
+    commit = Environment.GetEnvironmentVariable("APP_COMMIT") ?? ""
+}));
 
 // Health check endpoint
 app.MapGet("/health", async (IDbContextFactory<AppDbContext> dbFactory) =>

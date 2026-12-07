@@ -32,7 +32,7 @@ public sealed class GitHttpBackendMiddleware
         _logger = logger;
     }
 
-    public async Task InvokeAsync(HttpContext context, IConfiguration config, IRepositoryService repoService, IIssueAutoCloseService issueAutoCloseService, IWorkflowService workflowService, IAGitFlowService agitFlowService, IRepositoryTrafficService trafficService, ISecretScanService secretScanService, IBranchProtectionService branchProtectionService)
+    public async Task InvokeAsync(HttpContext context, IConfiguration config, IRepositoryService repoService, IIssueAutoCloseService issueAutoCloseService, IWorkflowService workflowService, IAGitFlowService agitFlowService, IRepositoryTrafficService trafficService, ISecretScanService secretScanService, IBranchProtectionService branchProtectionService, IAdminService adminService)
     {
         // Only handle /git/* paths; let everything else pass through.
         if (!context.Request.Path.StartsWithSegments("/git", out var remaining))
@@ -44,7 +44,13 @@ public sealed class GitHttpBackendMiddleware
         // Example:
         //   Request.Path: /git/MyRepo.git/info/refs
         //   remaining:    /MyRepo.git/info/refs
-        var projectRoot = config["Git:ProjectRoot"] ?? "/repos";
+        // Resolve the repo root the same way the UI does (Home.razor, AttachmentService):
+        // admin-configured SystemSettings.ProjectRoot wins over appsettings. Otherwise repos
+        // created through the UI live somewhere http-backend never looks and pushes 404.
+        var systemSettings = await adminService.GetSystemSettingsAsync();
+        var projectRoot = !string.IsNullOrEmpty(systemSettings.ProjectRoot)
+            ? systemSettings.ProjectRoot
+            : config["Git:ProjectRoot"] ?? "/repos";
         var pathInfo = remaining.Value ?? "/";
         if (string.IsNullOrWhiteSpace(pathInfo))
             pathInfo = "/";
@@ -57,6 +63,20 @@ public sealed class GitHttpBackendMiddleware
             return;
         }
 
+        // Some repos are stored on disk as "{name}.git", others as plain "{name}".
+        // Clone URLs always say "{name}.git"; if that directory is missing but the
+        // suffix-less one exists, rewrite PATH_INFO so http-backend finds it.
+        var urlRepoSegment = pathInfo.Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        if (urlRepoSegment != null && urlRepoSegment.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+        {
+            var bareName = urlRepoSegment[..^4];
+            if (!Directory.Exists(Path.Combine(projectRoot, urlRepoSegment)) &&
+                Directory.Exists(Path.Combine(projectRoot, bareName)))
+            {
+                pathInfo = "/" + bareName + pathInfo[(urlRepoSegment.Length + 1)..];
+            }
+        }
+
         // Block push to archived repos
         var reqService = context.Request.Query["service"].FirstOrDefault() ?? "";
         if (pathInfo.Contains("git-receive-pack") || reqService == "git-receive-pack")
@@ -64,7 +84,11 @@ public sealed class GitHttpBackendMiddleware
             var segments = pathInfo.Split('/', StringSplitOptions.RemoveEmptyEntries);
             if (segments.Length >= 1)
             {
-                var repoMeta = await repoService.GetRepositoryAsync(segments[0]);
+                // DB stores repo names without the .git suffix
+                var lookupName = segments[0].EndsWith(".git", StringComparison.OrdinalIgnoreCase)
+                    ? segments[0][..^4]
+                    : segments[0];
+                var repoMeta = await repoService.GetRepositoryAsync(lookupName);
                 if (repoMeta?.IsArchived == true)
                 {
                     context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -85,7 +109,12 @@ public sealed class GitHttpBackendMiddleware
             ["PATH_INFO"] = pathInfo,
             ["QUERY_STRING"] = context.Request.QueryString.HasValue ? context.Request.QueryString.Value!.TrimStart('?') : "",
             ["CONTENT_TYPE"] = context.Request.ContentType ?? "",
-            ["REMOTE_USER"] = context.User?.Identity?.IsAuthenticated == true ? context.User.Identity!.Name : "",
+            // http-backend refuses receive-pack when REMOTE_USER is empty. With
+            // Git:RequireAuth=false (dev), no auth middleware runs, so pushes would be
+            // impossible; treat the caller as "anonymous" — the operator opted out of auth.
+            ["REMOTE_USER"] = context.User?.Identity?.IsAuthenticated == true
+                ? context.User.Identity!.Name
+                : (config.GetValue("Git:RequireAuth", true) ? "" : "anonymous"),
             // Optional, but helpful:
             ["REMOTE_ADDR"] = context.Connection.RemoteIpAddress?.ToString() ?? ""
         };
@@ -314,6 +343,16 @@ public sealed class GitHttpBackendMiddleware
                     {
                         using (var repo = new Repository(repoDir))
                         {
+                            // First push to an empty repo: bare init points HEAD at
+                            // master, but the pushed branch is usually main. Re-target
+                            // HEAD so clones check out the branch that actually exists.
+                            if (repo.Head?.Tip == null)
+                            {
+                                var firstBranch = repo.Branches.FirstOrDefault(b => !b.IsRemote && b.Tip != null);
+                                if (firstBranch != null)
+                                    repo.Refs.UpdateTarget("HEAD", firstBranch.CanonicalName);
+                            }
+
                             var defaultBranch = repo.Branches["main"] ?? repo.Branches["master"] ?? repo.Head;
                             if (defaultBranch?.Tip != null)
                             {

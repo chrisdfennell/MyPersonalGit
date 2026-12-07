@@ -175,6 +175,16 @@ public class AuthServiceTests
     }
 
     [Fact]
+    public async Task RegisterAsync_FirstUserBecomesAdmin_LaterUsersDoNot()
+    {
+        var first = await _service.RegisterAsync("alice", "alice@test.com", "password123");
+        var second = await _service.RegisterAsync("bob", "bob@test.com", "password456");
+
+        Assert.True(first!.IsAdmin);
+        Assert.False(second!.IsAdmin);
+    }
+
+    [Fact]
     public async Task RegisterAsync_RejectsDuplicateUsername()
     {
         await _service.RegisterAsync("alice", "alice@test.com", "password123");
@@ -1167,6 +1177,18 @@ public class RepositoryServiceTests
     {
         var repo = await _service.GetRepositoryAsync("nonexistent");
         Assert.Null(repo);
+    }
+
+    [Fact]
+    public async Task UpdateRepositoryAsync_AcceptsGitSuffixedFolderName()
+    {
+        await SeedRepo("labby");
+
+        var updated = await _service.UpdateRepositoryAsync("labby.git", r => r.Description = "updated description");
+        Assert.True(updated);
+
+        var repo = await _service.GetRepositoryAsync("labby");
+        Assert.Equal("updated description", repo!.Description);
     }
 
     [Fact]

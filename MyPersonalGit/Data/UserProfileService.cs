@@ -445,7 +445,9 @@ public class UserProfileService : IUserProfileService
         {
             Username = username,
             Name = name,
-            Token = token,
+            Token = string.Empty, // plaintext is returned once, never stored
+            TokenHash = PatTokenService.HashToken(token),
+            TokenPrefix = PatTokenService.TokenPrefix(token),
             Scopes = scopes,
             CreatedAt = DateTime.UtcNow,
             ExpiresAt = expiresAt,
@@ -474,10 +476,8 @@ public class UserProfileService : IUserProfileService
 
     private static string GenerateToken()
     {
-        var bytes = new byte[32];
-        using var rng = RandomNumberGenerator.Create();
-        rng.GetBytes(bytes);
-        return "mypg_" + Convert.ToBase64String(bytes).Replace("+", "").Replace("/", "").Replace("=", "")[..40];
+        return "mypg_" + RandomNumberGenerator.GetString(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", 40);
     }
 
     public async Task<List<ActiveUserSession>> GetSessionsAsync(string username)
