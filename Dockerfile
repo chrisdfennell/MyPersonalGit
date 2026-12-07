@@ -7,7 +7,7 @@ COPY MyPersonalGit/ MyPersonalGit/
 RUN dotnet publish "MyPersonalGit/MyPersonalGit.csproj" -c Release -o /app/publish -maxcpucount:1
 
 # Run Stage
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
+FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 
 LABEL org.opencontainers.image.source="https://github.com/ChrisDFennell/MyPersonalGit" \
       org.opencontainers.image.description="Self-hosted Git server"
